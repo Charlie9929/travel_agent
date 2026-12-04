@@ -2,7 +2,7 @@
 
 行伴是一款面向多人出行场景的 AI 旅行规划与协作产品。用户可以通过自然语言提出目的地、日期、预算和偏好，由 Agent 生成结构化行程；系统随后结合高德地图、天气、营业时间、预算和时间约束完成校验，并允许同行成员共同讨论、调整和确认方案。
 
-项目以 **Web 系统**作为课程代码仓库与主要交付成果，同时提供一个基于 Capacitor 封装的 Android 演示版本，用于移动端交互与视觉展示。
+项目以 Web 系统作为主要交付成果，同时提供一个基于 Capacitor 封装的 Android 演示版本。
 
 ## 在线体验
 
@@ -13,12 +13,12 @@
 
 ## 核心流程
 
-1. 用户创建行程，填写出发城市、目的城市、日期、人数、预算和旅行偏好。
-2. Agent 生成包含活动、住宿、餐饮和跨城交通的结构化候选行程。
-3. 后端对候选结果执行 Schema、时间、预算、营业时间、POI 和路线校验，并使用高德数据回填地点 ID 与坐标。
-4. 用户查看候选方案后确认应用，也可以发起局部重排或整体调整。
-5. 同行成员通过协作大厅共享需求、讨论方案，并由有权限的成员确认变更。
-6. 最终行程在地图与日程视图中呈现，可查询交通方式、跳转地图导航，并记录费用和旅行手帐。
+```text
+用户需求 → Agent 生成候选 → 地图/天气核验 → Schema 与业务规则校验
+→ 自动修复或降级 → 用户确认 → 版本化保存与多人协同
+```
+
+初次生成采用“快速初稿 + 后台质量门”模式：模型先产出结构化初稿，前端立即展示；后台继续核验真实地点、路线和天气，最终通过质量门后才写入正式行程。前端通过 SSE 展示实时阶段进度，外部查询使用短期缓存和同查询并发去重。
 
 ## 已实现功能
 
@@ -60,7 +60,7 @@
 ```mermaid
 flowchart LR
     U[Web / Android 演示端] --> F[React + TypeScript + Vite]
-    F -->|REST / Bearer Token| B[FastAPI]
+    F -->|REST / SSE / Bearer Token| B[FastAPI]
     B --> D[(PostgreSQL)]
     B --> L[DeepSeek]
     B --> A[高德 Web 服务]
@@ -100,28 +100,21 @@ flowchart LR
 │       └── assets/           # 图片与视频素材
 ├── backend/                  # FastAPI 后端
 │   ├── app/
-│   │   ├── api/v1/           # REST 接口
+│   │   ├── api/v1/           # REST 与 SSE 接口
 │   │   ├── db/               # 数据库与模型
 │   │   ├── integrations/     # AI、高德、天气、OCR 适配器
 │   │   ├── schemas/          # 请求、响应和领域 Schema
 │   │   └── services/         # Agent 与业务服务
 │   ├── migrations/           # Alembic 数据库迁移
 │   └── tests/                # 单元、集成和外部服务测试
-├── docs/                     # 协作规则、Schema、Prompt 与联调文档
+├── docs/                     # 质量评测和联调文档
 ├── deploy/cloudflare/        # Web 部署说明
-├── Project_Kickoff.pdf       # 课程项目要求
 └── render.yaml               # Render 部署配置
 ```
 
 ## 本地运行
 
-### 1. 环境要求
-
-- Python 3.12+
-- Node.js 20.19+ 或 22.12+
-- PostgreSQL
-
-### 2. 启动后端
+### 启动后端
 
 ```bash
 cd backend
@@ -129,18 +122,11 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[dev]'
 cp .env.example .env
-```
-
-根据本机 PostgreSQL 配置修改 `backend/.env` 中的 `DATABASE_URL`，然后执行：
-
-```bash
 alembic upgrade head
 uvicorn app.main:app --reload
 ```
 
-后端默认运行在 <http://127.0.0.1:8000>，接口文档位于 <http://127.0.0.1:8000/docs>。
-
-### 3. 启动前端
+### 启动前端
 
 另开一个终端：
 
@@ -151,34 +137,7 @@ cp .env.example .env.local
 npm run dev
 ```
 
-前端默认运行在 <http://localhost:5173>。`VITE_API_BASE_URL=auto` 时，页面会自动连接当前主机的 `8000` 端口，便于在同一局域网内使用手机测试。
-
-## 环境变量
-
 项目只提交 `.env.example`，请勿提交包含真实密钥的 `.env` 或 `.env.local`。
-
-### 后端 `backend/.env`
-
-| 变量 | 用途 |
-| --- | --- |
-| `DATABASE_URL` | PostgreSQL 异步连接地址 |
-| `JWT_SECRET` | 登录令牌签名密钥 |
-| `LLM_USE_FAKE` | 是否使用本地 Fake LLM；接入真实模型时设为 `false` |
-| `DEEPSEEK_API_KEY` | DeepSeek API 密钥 |
-| `AMAP_API_KEY` | 高德 Web 服务 API Key |
-| `QWEATHER_API_HOST` | 和风天气专属 API Host |
-| `QWEATHER_API_KEY` / `QWEATHER_JWT_TOKEN` | 和风天气鉴权信息，按鉴权方式二选一 |
-| `BAIDU_OCR_API_KEY` / `BAIDU_OCR_SECRET_KEY` | 攻略截图文字识别凭据 |
-
-### 前端 `frontend/.env.local`
-
-| 变量 | 用途 |
-| --- | --- |
-| `VITE_API_BASE_URL` | 后端 API 地址；本地联调可使用 `auto` |
-| `VITE_AMAP_JS_KEY` | 高德 Web 端 JS API Key |
-| `VITE_AMAP_SECURITY_CODE` | 高德 JS API 安全密钥 |
-
-高德 JS API Key 与后端的高德 Web 服务 Key 属于不同类型，不能混用。
 
 ## 测试与构建
 
@@ -188,42 +147,25 @@ npm run dev
 cd backend
 source .venv/bin/activate
 ruff check .
-pytest
+pytest -q
 ```
 
-真实 PostgreSQL 与真实外部服务测试默认跳过，避免误用密钥或消耗额度；需要时可显式开启：
+当前离线测试结果：**104 passed，2 skipped**；前端 `npm run build` 已通过。真实配置测试、延迟采样和限制说明见 [`docs/agent-quality-evaluation.md`](docs/agent-quality-evaluation.md)。
+
+真实 PostgreSQL 与真实外部服务测试默认跳过，需要时可显式开启：
 
 ```bash
 RUN_DB_INTEGRATION=1 pytest -q tests/test_backend_e2e_db.py
 RUN_LIVE_EXTERNAL=1 pytest -q tests/test_live_external_e2e.py
 ```
 
-前端生产构建：
-
-```bash
-cd frontend
-npm run build
-```
-
 ## 部署
-
-当前线上版本采用：
 
 - Cloudflare Pages：托管前端静态资源。
 - Render：托管 FastAPI 后端。
 - PostgreSQL：保存用户、行程、协作消息、AI 运行记录和旅行记录。
 
-部署所需变量、构建命令和常见问题参见 [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md)。线上密钥应只配置在部署平台的环境变量中，不能写入代码或提交到仓库。
-
-## Android 演示版本
-
-项目另有一个使用 Capacitor 将现有 React 前端封装而成的 Android 演示版本：
-
-- 应用名称：行伴
-- Android 包名：`com.xingban.travel`
-- 与 Web 版共享业务逻辑及线上后端服务。
-- 当前 Debug APK 仅用于内部测试和设计展示，没有公开下载地址。
-- Android 工程由组员在本地生成，暂未纳入本仓库；本仓库的正式代码交付仍以 Web 系统为准。
+部署所需变量、构建命令和常见问题参见 [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md)。线上密钥只能配置在部署平台的环境变量中。
 
 ## 设计原则与限制
 
@@ -233,10 +175,8 @@ npm run build
 - 费用模块仅提供记录与分摊建议，不处理真实支付。
 - 历史版本用于追溯，不提供自动回滚。
 
-## 相关文档
+## 项目仓库
 
-- `Project_Kickoff.pdf`：课程要求与最终展示标准。
-- `AI 多人旅行规划助手 · 项目完整指导书 (1).docx`：项目完整指导书。
-- `backend/README.md`：后端能力、配置和测试说明。
-- `frontend/README.md`：前端配置和联调说明。
-- `docs/`：多人协同、行程边界交通、Schema、Prompt 和联调资料。
+- GitHub：<https://github.com/Charlie9929/travel_agent>
+- 后端接口说明：见 [`backend/README.md`](backend/README.md)
+- 部署说明：见 [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md)

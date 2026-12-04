@@ -78,7 +78,13 @@ function persistWorkspace(workspace: Workspace) {
   localStorage.setItem(cachedWorkspaceKey(workspace.tripId), JSON.stringify(workspace));
 }
 
-const generationSteps = ["正在读取需求", "正在构思行程", "正在生成计划"];
+const generationSteps = [
+  "正在读取需求",
+  "正在构思行程",
+  "初稿已生成，正在核验地点",
+  "正在检查路线和天气",
+  "正在保存最终行程",
+];
 
 function shareCodeFromPath() {
   const match = window.location.pathname.match(/^\/join\/([^/]+)$/);
@@ -223,6 +229,7 @@ function App() {
   const [generationContext, setGenerationContext] = useState("");
   const [clarifyQuestions, setClarifyQuestions] = useState<string[]>([]);
   const [generationStep, setGenerationStep] = useState(0);
+  const [generationDraft, setGenerationDraft] = useState<JsonObject | null>(null);
   const [reviseOpen, setReviseOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [guideResult, setGuideResult] = useState<{ runId: number; candidates: JsonObject[] } | null>(null);
@@ -985,19 +992,35 @@ function App() {
   const handleGenerate = async (requirementsText: string, referenceGuide = "") => {
     if (!workspace || !ensureTripWritable()) return;
     setReplanLoading(true);
+    setGenerationDraft(null);
     try {
       const queued = await api.ai.generateAsync(workspace.tripId, requirementsText || undefined, referenceGuide || undefined);
       const runId = Number(queued.ai_run_id);
-      let status = "running";
-      while (status === "running") {
-        await new Promise((resolve) => window.setTimeout(resolve, 1500));
-        const run = await api.ai.run(runId);
-        status = String(run.status ?? "running");
+      const updateRun = (run: JsonObject) => {
         const progressStep = Number(run.progress_step);
         if (progressStep >= 1 && progressStep <= generationSteps.length) setGenerationStep(progressStep - 1);
+        const candidate = run.candidate_output as JsonObject | undefined;
+        const draft = candidate?.draft_itinerary;
+        if (draft && typeof draft === "object") setGenerationDraft(draft as JsonObject);
+      };
+      let finalRun: JsonObject | null = null;
+      try {
+        finalRun = await api.ai.streamRun(runId, updateRun);
+      } catch {
+        // SSE is an acceleration path. Keep the old polling path as a safe
+        // fallback for proxies or older deployments that buffer event streams.
+      }
+      let status = String(finalRun?.status ?? "running");
+      while (!["applied", "succeeded", "failed"].includes(status)) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        const run = await api.ai.run(runId);
+        finalRun = run;
+        updateRun(run);
+        status = String(run.status ?? "running");
       }
       if (status !== "applied" && status !== "succeeded") throw new Error("Agent 生成失败，请稍后重试");
       setGenerationStep(generationSteps.length);
+      setGenerationDraft(null);
       setGenerateOpen(false);
       await refreshWorkspace(workspace.tripId);
       setNotice("Agent 已生成并保存初始行程");
@@ -1438,7 +1461,7 @@ function App() {
         <button className="secondary-button full-button" onClick={() => void handleCopyInvite()}>复制邀请链接</button>
         <small className="invite-link-note">通过链接加入的成员默认为“可编辑”，加入后可在头像处调整。</small>
       </ModalSheet>}
-      {workspace && generateOpen && <GenerationInputSheet questions={clarifyQuestions} loading={replanLoading} processingSteps={generationSteps} processingStep={generationStep} onRecognize={handleRecognizeGuideImage} onSubmit={(answer, guideText) => void handlePrepareGeneration(answer, guideText)} onClose={() => setGenerateOpen(false)} />}
+      {workspace && generateOpen && <GenerationInputSheet questions={clarifyQuestions} loading={replanLoading} processingSteps={generationSteps} processingStep={generationStep} draftPreview={generationDraft} onRecognize={handleRecognizeGuideImage} onSubmit={(answer, guideText) => void handlePrepareGeneration(answer, guideText)} onClose={() => setGenerateOpen(false)} />}
       {workspace && reviseOpen && <TextActionSheet title="整体调整行程" label="你希望怎样修改？" placeholder="例如：降低预算，并把第二天下午改为室内活动" loading={replanLoading} submitText="生成调整候选" onSubmit={(value) => void handleRevise(value)} onClose={() => setReviseOpen(false)} required />}
       {replanActivity && <TextActionSheet title={`调整：${replanActivity.title}`} label="调整要求" placeholder="说明希望保留和改变的内容" loading={replanLoading} submitText="生成局部调整候选" onSubmit={(value) => void handleReplan(value)} onClose={() => setReplanActivity(null)} required />}
       {workspace && tripNotesOpen && <SaveTextSheet title="同行者的想法" intro="同一行程的成员都可以查看、编辑和保存；这些内容不会作为 Agent 的输入。" label="想法与备注" placeholder="例如：不赶早，留出拍照时间；周六中午想吃杭帮菜。" value={tripNote} onSave={handleSaveTripNote} onClose={() => setTripNotesOpen(false)} readOnly={isTripArchived} />}

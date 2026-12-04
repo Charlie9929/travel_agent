@@ -282,6 +282,46 @@ export const api = {
     importGuide: (tripId: number, text: string) => request<JsonObject>("/ai/import-guide", { method: "POST", body: JSON.stringify({ trip_id: tripId, text }) }),
     recognizeGuideImage: (tripId: number, file: File) => request<{ text: string; line_count: number; provider: string }>(`/ai/import-guide/ocr?trip_id=${tripId}`, { method: "POST", headers: { "Content-Type": file.type }, body: file }),
     run: (runId: number) => request<JsonObject>(`/ai/runs/${runId}`),
+    streamRun: async (runId: number, onUpdate: (run: JsonObject) => void): Promise<JsonObject | null> => {
+      const token = getToken();
+      let response: Response;
+      try {
+        response = await fetch(`${baseUrl}/ai/runs/${runId}/events`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+      } catch (error) {
+        throw new ApiError("无法连接后端，请确认 FastAPI 已启动", 0, "NETWORK_ERROR", error);
+      }
+      if (!response.ok || !response.body) {
+        throw new ApiError(`实时进度连接失败：${response.status}`, response.status, "STREAM_UNAVAILABLE");
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let latest: JsonObject | null = null;
+      const consume = (chunk: string) => {
+        buffer += chunk;
+        const blocks = buffer.split("\n\n");
+        buffer = blocks.pop() || "";
+        blocks.forEach((block) => {
+          const line = block.split("\n").find((item) => item.startsWith("data: "));
+          if (!line) return;
+          try {
+            latest = JSON.parse(line.slice(6)) as JsonObject;
+            onUpdate(latest);
+          } catch {
+            // Ignore an incomplete/malformed event and let the next poll fallback handle it.
+          }
+        });
+      };
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        consume(decoder.decode(value, { stream: true }));
+      }
+      consume(decoder.decode());
+      return latest as JsonObject | null;
+    },
     retryApply: (runId: number) => request<JsonObject>(`/ai/runs/${runId}/retry-apply`, { method: "POST" }),
     applyRun: (tripId: number, runId: number, tripVersion: number) => request<JsonObject>(`/trips/${tripId}/ai-runs/${runId}/apply`, { method: "POST", body: JSON.stringify({ trip_version: tripVersion, apply_mode: "replace_itinerary", selected_candidate_ids: [] }) }),
     verifyGuideRun: (tripId: number, runId: number, tripVersion: number, placements: { candidate_id: string; day_number: number; order_index: number }[]) => request<{ candidates: JsonObject[] }>(`/trips/${tripId}/ai-runs/${runId}/verify-guide`, { method: "POST", body: JSON.stringify({ trip_version: tripVersion, placements }) }),

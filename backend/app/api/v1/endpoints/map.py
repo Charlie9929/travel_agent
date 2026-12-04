@@ -25,6 +25,7 @@ def get_amap_client() -> AmapClient:
         min_interval_seconds=settings.amap_min_interval_seconds,
         route_min_interval_seconds=settings.amap_route_min_interval_seconds,
         rate_limit_retries=settings.amap_rate_limit_retries,
+        poi_cache_ttl_seconds=settings.amap_poi_cache_ttl_seconds,
     )
 
 

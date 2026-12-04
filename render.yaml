@@ -27,6 +27,8 @@ services:
         sync: false
       - key: AMAP_API_KEY
         sync: false
+      - key: QWEATHER_AUTH_TYPE
+        value: api_key
       - key: QWEATHER_API_HOST
         sync: false
       - key: QWEATHER_API_KEY

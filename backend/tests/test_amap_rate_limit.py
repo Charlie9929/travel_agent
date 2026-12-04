@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -70,6 +71,47 @@ async def test_poi_search_retries_account_qps_limit(monkeypatch: pytest.MonkeyPa
     assert fake_http.calls == 2
     assert result["items"][0]["poi_id"] == "B001"
     sleep.assert_awaited_once_with(1)
+
+
+@pytest.mark.asyncio
+async def test_poi_search_coalesces_same_inflight_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class OneResponseClient(FakeHttpClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.responses = [
+                FakeResponse(
+                    {
+                        "status": "1",
+                        "pois": [{"id": "B001", "name": "宽窄巷子", "location": "104.055,30.670"}],
+                    }
+                )
+            ]
+
+        async def get(self, *args: object, **kwargs: object) -> FakeResponse:
+            await asyncio.sleep(0)
+            return await super().get(*args, **kwargs)
+
+    fake_http = OneResponseClient()
+    monkeypatch.setattr(
+        "app.integrations.amap.client.httpx.AsyncClient", lambda **kwargs: fake_http
+    )
+    client = AmapClient(
+        base_url="https://restapi.amap.com",
+        api_key="test-key",
+        min_interval_seconds=0,
+    )
+
+    first, second = await asyncio.gather(
+        client.search_poi(keyword="宽窄巷子", city="成都"),
+        client.search_poi(keyword="宽窄巷子", city="成都"),
+    )
+
+    assert fake_http.calls == 1
+    assert first["items"] == second["items"]
+    cached = await client.search_poi(keyword="宽窄巷子", city="成都")
+    assert cached["cache_hit"] is True
 
 
 def test_normalize_route_includes_polyline_geometry() -> None:

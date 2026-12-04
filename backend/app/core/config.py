@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     amap_route_min_interval_seconds: float = 0.42
     amap_route_max_concurrency: int = 8
     route_cache_ttl_seconds: float = 86400.0
+    amap_poi_cache_ttl_seconds: float = 86400.0
     amap_rate_limit_retries: int = 3
 
     qweather_api_host: str = ""
@@ -59,6 +60,23 @@ class Settings(BaseSettings):
         r"192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|"
         r"100(?:\.\d{1,3}){3})(?::\d+)?$"
     )
+
+    @field_validator("debug", mode="before")
+    @classmethod
+    def normalize_debug_value(cls, value: object) -> object:
+        """Accept common deployment labels without crashing settings loading.
+
+        Some hosting shells expose ``DEBUG=release`` globally.  The project
+        uses a boolean switch, so treat release/production labels as false
+        instead of failing before the application or test suite starts.
+        """
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {"release", "production", "prod", "off", "false", "0"}:
+                return False
+            if normalized in {"debug", "development", "dev", "on", "true", "1"}:
+                return True
+        return value
 
 
 @lru_cache

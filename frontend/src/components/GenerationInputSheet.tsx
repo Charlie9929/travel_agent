@@ -3,14 +3,38 @@ import { ImagePlus, X } from "lucide-react";
 import { ModalSheet } from "./ModalSheet";
 import { ProcessingLabel } from "./ProcessingLabel";
 import { ProcessingSteps } from "./ProcessingSteps";
+import type { JsonObject } from "../api/client";
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+function DraftPreview({ draft }: { draft: JsonObject }) {
+  const days = Array.isArray(draft.days) ? draft.days : [];
+  const activities = days.flatMap((day) => {
+    if (!day || typeof day !== "object") return [];
+    const items = Array.isArray((day as JsonObject).activities)
+      ? (day as JsonObject).activities as unknown[]
+      : [];
+    return items.flatMap((item: unknown) => {
+      if (!item || typeof item !== "object") return [];
+      const title = String((item as JsonObject).title ?? "").trim();
+      return title ? [title] : [];
+    });
+  });
+
+  if (!activities.length) return null;
+  return <section className="generation-draft-preview">
+    <strong>基础行程已经出来了</strong>
+    <small>地图、路线和天气正在后台核验，下面是当前初稿：</small>
+    <ul>{activities.slice(0, 6).map((title, index) => <li key={`${title}-${index}`}>{title}</li>)}</ul>
+  </section>;
+}
 
 export function GenerationInputSheet({
   questions,
   loading,
   processingSteps,
   processingStep,
+  draftPreview,
   onRecognize,
   onSubmit,
   onClose,
@@ -19,6 +43,7 @@ export function GenerationInputSheet({
   loading: boolean;
   processingSteps: string[];
   processingStep: number;
+  draftPreview?: JsonObject | null;
   onRecognize: (file: File) => Promise<string>;
   onSubmit: (answer: string, guideText: string) => void;
   onClose: () => void;
@@ -67,6 +92,7 @@ export function GenerationInputSheet({
         <textarea className="text-area guide-text-area" value={guideText} onChange={(event) => setGuideText(event.target.value)} placeholder="也可以直接粘贴攻略文字；识别后可在这里校对。" />
         {error && <p className="form-error">{error}</p>}
       </section>}
+      {loading && draftPreview && <DraftPreview draft={draftPreview} />}
       {loading && <ProcessingSteps steps={processingSteps} activeStep={processingStep} />}
       <button className="primary-button full-button" disabled={loading || recognizing || (questions.length ? !answer.trim() : !answer.trim() && !guideText.trim())}>{loading ? <ProcessingLabel /> : questions.length ? "回答并继续" : "让 Agent 理解需求并生成"}</button>
     </form>

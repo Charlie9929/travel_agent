@@ -9,6 +9,24 @@ frontend/node_modules/
 frontend/dist/
 backend/uploads/
 
+# Local-only Capacitor Android wrapper; keep the APK project on the build machine
+frontend/android/
+frontend/capacitor.config.ts
+
+# Android/Capacitor local build outputs and machine-specific files
+**/android/.gradle/
+**/android/.cxx/
+**/android/**/build/
+**/android/local.properties
+**/android/captures/
+**/.idea/
+**/*.iml
+*.apk
+*.aab
+*.apks
+*.jks
+*.keystore
+
 # Python caches and local tooling
 **/__pycache__/
 **/.pytest_cache/
@@ -29,3 +47,6 @@ tmp/
 /第一周技术对接待确认事项.docx
 /系统设计与工作计划_材料（简）.md
 /项目全流程指导书.md
+
+# Local-only Codex workspace rules
+/CODEX_WORKSPACE_RULES.md

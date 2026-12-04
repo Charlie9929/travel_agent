@@ -1,7 +1,10 @@
+import asyncio
 import json
+import time
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
 from app.api.dependencies import (
@@ -519,9 +522,65 @@ async def get_run(
             "retry_count": run.retry_count,
             "progress_step": (run.input_snapshot or {}).get("progress_step"),
             "progress_label": (run.input_snapshot or {}).get("progress_label"),
+            "generation_phase": (run.input_snapshot or {}).get("generation_phase"),
+            "generation_metrics": (run.input_snapshot or {}).get("generation_metrics"),
             "created_at": run.created_at,
             "applied_at": run.applied_at,
         }
+    )
+
+
+@router.get("/runs/{ai_run_id}/events")
+async def stream_run_events(
+    ai_run_id: int, session: DbSession, current_user: CurrentUser
+) -> StreamingResponse:
+    run = await session.scalar(select(AiRunLog).where(AiRunLog.id == ai_run_id))
+    if run is None:
+        raise NotFoundError("AI 调用记录不存在")
+    await require_trip_member(session, run.trip_id, current_user.id)
+
+    async def event_stream():
+        last_payload = ""
+        last_heartbeat = time.monotonic()
+        while True:
+            async with AsyncSessionFactory() as poll_session:
+                current = await poll_session.get(AiRunLog, ai_run_id)
+                if current is None:
+                    return
+                payload = {
+                    "id": current.id,
+                    "trip_id": current.trip_id,
+                    "status": current.status,
+                    "candidate_output": current.candidate_output,
+                    "error_code": current.error_code,
+                    "retry_count": current.retry_count,
+                    "progress_step": (current.input_snapshot or {}).get("progress_step"),
+                    "progress_label": (current.input_snapshot or {}).get("progress_label"),
+                    "generation_phase": (current.input_snapshot or {}).get("generation_phase"),
+                    "generation_metrics": (current.input_snapshot or {}).get("generation_metrics"),
+                    "created_at": current.created_at,
+                    "applied_at": current.applied_at,
+                }
+            serialized = json.dumps(payload, ensure_ascii=False, default=str, sort_keys=True)
+            if serialized != last_payload:
+                last_payload = serialized
+                last_heartbeat = time.monotonic()
+                yield f"event: progress\ndata: {serialized}\n\n"
+            elif time.monotonic() - last_heartbeat >= 10:
+                last_heartbeat = time.monotonic()
+                yield ": keep-alive\n\n"
+            if payload["status"] in {"applied", "succeeded", "failed"}:
+                return
+            await asyncio.sleep(0.8)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

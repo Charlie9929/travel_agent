@@ -21,6 +21,7 @@ class AmapClient:
         min_interval_seconds: float = 1.1,
         route_min_interval_seconds: float = 0.42,
         rate_limit_retries: int = 3,
+        poi_cache_ttl_seconds: float = 86400.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -28,9 +29,11 @@ class AmapClient:
         self.min_interval_seconds = min_interval_seconds
         self.route_min_interval_seconds = route_min_interval_seconds
         self.rate_limit_retries = rate_limit_retries
+        self.poi_cache_ttl_seconds = poi_cache_ttl_seconds
         self._last_request_at: dict[str, float] = {}
         self._rate_locks: dict[str, asyncio.Lock] = {}
-        self._poi_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._poi_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self._poi_inflight: dict[tuple[str, str], asyncio.Task[dict[str, Any]]] = {}
         self._district_cache: dict[str, Any] | None = None
 
     def _require_key(self) -> None:
@@ -40,8 +43,24 @@ class AmapClient:
     async def search_poi(self, *, keyword: str, city: str) -> dict[str, Any]:
         self._require_key()
         cache_key = (city.strip().casefold(), keyword.strip().casefold())
-        if cache_key in self._poi_cache:
-            return self._poi_cache[cache_key]
+        cached = self._poi_cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] <= self.poi_cache_ttl_seconds:
+            return {**cached[1], "cache_hit": True}
+        if cached:
+            self._poi_cache.pop(cache_key, None)
+
+        task = self._poi_inflight.get(cache_key)
+        if task is None:
+            task = asyncio.create_task(self._fetch_poi(keyword=keyword, city=city))
+            self._poi_inflight[cache_key] = task
+        try:
+            return await task
+        finally:
+            if self._poi_inflight.get(cache_key) is task:
+                self._poi_inflight.pop(cache_key, None)
+
+    async def _fetch_poi(self, *, keyword: str, city: str) -> dict[str, Any]:
+        cache_key = (city.strip().casefold(), keyword.strip().casefold())
 
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             body = await self._search_poi_with_retry(client=client, keyword=keyword, city=city)
@@ -78,7 +97,7 @@ class AmapClient:
                 }
             )
         result = {"items": pois, "provider": "amap", "queried_at": datetime.now(UTC)}
-        self._poi_cache[cache_key] = result
+        self._poi_cache[cache_key] = (time.monotonic(), result)
         return result
 
     async def districts(self) -> dict[str, Any]:

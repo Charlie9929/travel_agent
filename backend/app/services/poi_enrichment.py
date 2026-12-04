@@ -1,3 +1,4 @@
+import asyncio
 import re
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -66,10 +67,11 @@ async def enrich_itinerary_pois(
     }
     trip_anchors: list[tuple[float, float]] = []
     resolution_issues: list[dict[str, Any]] = []
+    activity_specs: dict[tuple[int, int], dict[str, Any]] = {}
+    pending_searches: dict[tuple[str, str], tuple[str, str]] = {}
 
-    for day in enriched.get("days", []):
-        day_anchors: list[tuple[float, float]] = []
-        for activity in day.get("activities", []):
+    for day_index, day in enumerate(enriched.get("days", [])):
+        for activity_index, activity in enumerate(day.get("activities", [])):
             location = activity.get("location")
             if not isinstance(location, dict):
                 continue
@@ -93,17 +95,60 @@ async def enrich_itinerary_pois(
             )
             search_city = normalize_poi_search_city(target_area)
             is_destination_area = search_city == destination_search_city
+            activity_key = (day_index, activity_index)
+            activity_specs[activity_key] = {
+                "keyword": str(keyword),
+                "target_area": target_area,
+                "search_city": search_city,
+                "is_destination_area": is_destination_area,
+                "requested_poi_id": requested_poi_id,
+                "verified_poi": verified_by_id.get(requested_poi_id or ""),
+                "search_key": (search_city.casefold(), str(keyword).casefold()),
+            }
+            search_key = (search_city.casefold(), str(keyword).casefold())
+            if activity_specs[activity_key]["verified_poi"] is None:
+                pending_searches.setdefault(search_key, (str(keyword), search_city))
 
-            result: dict[str, Any] = {"items": []}
-            poi = verified_by_id.get(requested_poi_id or "")
+    search_results: dict[tuple[str, str], dict[str, Any]] = {}
+    if pending_searches:
+        search_semaphore = asyncio.Semaphore(8)
+
+        async def fetch_search(
+            search_key: tuple[str, str], keyword: str, search_city: str
+        ) -> tuple[tuple[str, str], dict[str, Any]]:
+            async with search_semaphore:
+                return search_key, await client.search_poi(
+                    keyword=keyword,
+                    city=search_city,
+                )
+
+        fetched = await asyncio.gather(
+            *(
+                fetch_search(search_key, keyword, search_city)
+                for search_key, (keyword, search_city) in pending_searches.items()
+            )
+        )
+        search_results = dict(fetched)
+
+    for day_index, day in enumerate(enriched.get("days", [])):
+        day_anchors: list[tuple[float, float]] = []
+        for activity_index, activity in enumerate(day.get("activities", [])):
+            spec = activity_specs.get((day_index, activity_index))
+            if spec is None:
+                continue
+            location = activity.get("location")
+            if not isinstance(location, dict):
+                continue
+            result = {"items": []}
+            poi = spec["verified_poi"]
             if poi is None:
-                result = await client.search_poi(keyword=str(keyword), city=search_city)
+                result = search_results[spec["search_key"]]
                 poi = _pick_poi(
                     result.get("items", []),
-                    str(keyword),
-                    target_area,
+                    spec["keyword"],
+                    spec["target_area"],
                     anchors=day_anchors or trip_anchors,
-                    requested_poi_id=requested_poi_id,
+                    requested_poi_id=spec["requested_poi_id"],
                     expected_type=str(activity.get("type") or "") or None,
                 )
             if poi is None:
@@ -112,8 +157,8 @@ async def enrich_itinerary_pois(
                         "code": "POI_MATCH_UNCERTAIN",
                         "activity_id": activity.get("activity_id"),
                         "title": activity.get("title"),
-                        "query": keyword,
-                        "search_city": search_city,
+                        "query": spec["keyword"],
+                        "search_city": spec["search_city"],
                         "message": "没有找到兼顾名称、行政区和当前行程位置的可靠地点",
                         "candidates": _candidate_evidence(
                             result.get("items", []),
@@ -130,7 +175,7 @@ async def enrich_itinerary_pois(
                         "code": "POI_UNAVAILABLE",
                         "activity_id": activity.get("activity_id"),
                         "title": activity.get("title"),
-                        "query": keyword,
+                        "query": spec["keyword"],
                         "matched_name": poi.get("name"),
                         "message": (
                             f"高德地点标记为“{unavailable_reason}”，"
@@ -142,7 +187,7 @@ async def enrich_itinerary_pois(
 
             location.update(
                 {
-                    "name": poi.get("name") or keyword,
+                    "name": poi.get("name") or spec["keyword"],
                     "address": poi.get("address"),
                     "lng": poi.get("longitude"),
                     "lat": poi.get("latitude"),
@@ -153,7 +198,7 @@ async def enrich_itinerary_pois(
             coordinates = _coordinates(poi)
             # The departure station may be in another city. It should be verified, but it
             # must not pull destination POI matching toward the origin-city coordinate.
-            if coordinates is not None and is_destination_area:
+            if coordinates is not None and spec["is_destination_area"]:
                 day_anchors.append(coordinates)
                 trip_anchors.append(coordinates)
             queried_at = result.get("queried_at")
@@ -172,9 +217,9 @@ async def enrich_itinerary_pois(
                     "fetched_at": queried_at,
                     "note": "高德商户参考人均，非购票价格",
                 }
-            if is_destination_area and city_info["adcode"] is None:
+            if spec["is_destination_area"] and city_info["adcode"] is None:
                 city_info["adcode"] = poi.get("adcode")
-            if is_destination_area and city_info["province"] is None:
+            if spec["is_destination_area"] and city_info["province"] is None:
                 city_info["province"] = poi.get("province")
 
     enriched["_poi_resolution_issues"] = resolution_issues

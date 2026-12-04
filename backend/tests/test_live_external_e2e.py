@@ -1,4 +1,5 @@
 import os
+import time
 from collections.abc import AsyncIterator
 from datetime import date
 from uuid import uuid4
@@ -29,6 +30,9 @@ async def test_live_deepseek_amap_qweather_chain_persists_and_reloads() -> None:
     assert settings.qweather_api_host
     assert settings.qweather_api_key or settings.qweather_jwt_token
 
+    # The database integration test may have populated the module-level pool
+    # on a different pytest event loop. Recreate connections for this test.
+    await engine.dispose()
     connection = await engine.connect()
     outer_transaction = await connection.begin()
     session = AsyncSession(
@@ -67,9 +71,9 @@ async def test_live_deepseek_amap_qweather_chain_persists_and_reloads() -> None:
                 headers=headers,
                 json={
                     "title": "成都真实 API 当日行程",
-                    "city": "成都",
+                    "city": "成都市",
                     "city_adcode": "510100",
-                    "origin_city": "成都",
+                    "origin_city": "成都市",
                     "origin_city_adcode": "510100",
                     "start_date": today,
                     "end_date": today,
@@ -81,6 +85,7 @@ async def test_live_deepseek_amap_qweather_chain_persists_and_reloads() -> None:
             assert created.status_code == 201, created.text
             trip = created.json()["data"]
 
+            generation_started = time.perf_counter()
             generated = await client.post(
                 "/api/v1/ai/generate",
                 headers=headers,
@@ -89,8 +94,17 @@ async def test_live_deepseek_amap_qweather_chain_persists_and_reloads() -> None:
                     "additional_requirements": "生成精简的一日行程，安排 1 至 2 个真实地点。",
                 },
             )
+            generation_latency_ms = (time.perf_counter() - generation_started) * 1000
+            print(f"LIVE_GENERATE_LATENCY_MS={generation_latency_ms:.2f}")
             assert generated.status_code == 200, generated.text
             result = generated.json()["data"]
+            run_details = await client.get(
+                f"/api/v1/ai/runs/{result['ai_run_id']}", headers=headers
+            )
+            assert run_details.status_code == 200, run_details.text
+            print(
+                f"LIVE_GENERATE_METRICS={run_details.json()['data'].get('generation_metrics')}"
+            )
             assert result["status"] == "applied"
             assert not str(result["model"]).startswith("fake:")
             activities = result["itinerary"]["days"][0]["activities"]

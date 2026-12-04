@@ -1,6 +1,8 @@
 import asyncio
 import json
+import logging
 import re
+import time
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
@@ -37,6 +39,8 @@ from app.services.trip_location import requires_intercity_transport
 from app.services.trip_validation import enrich_route_checks, validate_trip_rules
 from app.services.versioning import bump_trip_version
 from app.services.weather_enrichment import enrich_itinerary_weather
+
+logger = logging.getLogger(__name__)
 
 TYPE_MAP = {
     "poi": "sight",
@@ -173,6 +177,7 @@ def get_amap_client() -> AmapClient:
         min_interval_seconds=settings.amap_min_interval_seconds,
         route_min_interval_seconds=settings.amap_route_min_interval_seconds,
         rate_limit_retries=settings.amap_rate_limit_retries,
+        poi_cache_ttl_seconds=settings.amap_poi_cache_ttl_seconds,
     )
 
 
@@ -200,14 +205,30 @@ async def generate_initial_itinerary(
     run: AiRunLog | None = None,
 ) -> tuple[AiRunLog, LLMResult, int]:
     settings = get_settings()
+    generation_started = time.perf_counter()
+    generation_metrics: dict[str, int | float] = {
+        "prequery_poi_ms": 0,
+        "llm_ms": 0,
+        "llm_calls": 0,
+        "poi_ms": 0,
+        "route_ms": 0,
+        "weather_ms": 0,
+        "schema_repairs": 0,
+        "reality_repairs": 0,
+        "opening_order_repairs": 0,
+    }
     trip = await session.scalar(select(Trip).where(Trip.id == trip_id))
     if trip is None:
         raise NotFoundError("行程不存在")
 
     amap_client = get_amap_client()
+    prequery_started = time.perf_counter()
     poi_candidates, pre_generation_warnings = await _prequery_poi_candidates(
         city=trip.city,
         client=amap_client,
+    )
+    generation_metrics["prequery_poi_ms"] = round(
+        (time.perf_counter() - prequery_started) * 1000
     )
     constraints = _generation_constraints(trip)
 
@@ -283,6 +304,8 @@ async def generate_initial_itinerary(
             request_id=request_id,
             timeout_seconds=settings.deepseek_timeout_seconds,
         )
+        generation_metrics["llm_calls"] += 1
+        generation_metrics["llm_ms"] += result.latency_ms
 
         planning_draft = result.parsed_data
         while True:
@@ -317,12 +340,32 @@ async def generate_initial_itinerary(
                     timeout_seconds=settings.deepseek_timeout_seconds,
                     temperature=0.3,
                 )
+                generation_metrics["llm_calls"] += 1
+                generation_metrics["llm_ms"] += result.latency_ms
+                generation_metrics["schema_repairs"] += 1
                 planning_draft = result.parsed_data
+
+        # The structural draft is useful to the user even while the external
+        # reality checks are still running. Keep it on the run record so the
+        # frontend can show a truthful preview without treating it as the
+        # final, applied itinerary.
+        run.candidate_output = {
+            "draft_itinerary": deepcopy(data),
+            "quality_status": "verifying",
+        }
+        run.input_snapshot = {
+            **(run.input_snapshot or {}),
+            "progress_step": 3,
+            "progress_label": "初稿已生成，正在核验真实地点",
+            "generation_phase": "draft_ready",
+        }
+        await session.commit()
 
         # Weather only depends on the dates/city, not on POI matching or route
         # validation. Start it before the slower AMap/repair loop and merge the
         # result into the final candidate afterwards.
         weather_input = deepcopy(data)
+        weather_started = time.perf_counter()
         weather_task = asyncio.create_task(
             enrich_itinerary_weather(
                 weather_input,
@@ -330,6 +373,13 @@ async def generate_initial_itinerary(
                 client=get_qweather_client(),
             )
         )
+        run.input_snapshot = {
+            **(run.input_snapshot or {}),
+            "progress_step": 4,
+            "progress_label": "正在检查路线和天气",
+            "generation_phase": "quality_gate",
+        }
+        await session.commit()
 
         reality_retry_count = 0
         opening_order_repair_count = 0
@@ -338,6 +388,7 @@ async def generate_initial_itinerary(
             poi_issues: list[dict] = []
             if _has_locations_to_enrich(data):
                 try:
+                    poi_started = time.perf_counter()
                     data = await enrich_itinerary_pois(
                         data,
                         city=trip.city,
@@ -346,8 +397,14 @@ async def generate_initial_itinerary(
                         client=amap_client,
                         verified_candidates=poi_candidates,
                     )
+                    generation_metrics["poi_ms"] += round(
+                        (time.perf_counter() - poi_started) * 1000
+                    )
                     poi_issues = data.pop("_poi_resolution_issues", [])
                 except AppError as exc:
+                    generation_metrics["poi_ms"] += round(
+                        (time.perf_counter() - poi_started) * 1000
+                    )
                     if not exc.code.startswith("AMAP_"):
                         raise
                     integration_warnings.append(
@@ -359,8 +416,12 @@ async def generate_initial_itinerary(
                         }
                     )
 
+            route_started = time.perf_counter()
             data, route_errors, route_warnings = await enrich_route_checks(
                 data, client=amap_client, reschedule=True, session=session
+            )
+            generation_metrics["route_ms"] += round(
+                (time.perf_counter() - route_started) * 1000
             )
             integration_warnings.extend({**warning, "degraded": True} for warning in route_warnings)
             rule_result = validate_trip_rules(data)
@@ -369,6 +430,7 @@ async def generate_initial_itinerary(
                 reordered_draft = _repair_opening_hours_order(planning_draft, repair_errors)
                 if reordered_draft is not None:
                     opening_order_repair_count += 1
+                    generation_metrics["opening_order_repairs"] += 1
                     planning_draft = reordered_draft
                     failed_candidate = planning_draft
                     data = compile_generation_draft(planning_draft, trip)
@@ -403,6 +465,9 @@ async def generate_initial_itinerary(
                     timeout_seconds=settings.deepseek_timeout_seconds,
                     temperature=0.3,
                 )
+                generation_metrics["llm_calls"] += 1
+                generation_metrics["llm_ms"] += result.latency_ms
+                generation_metrics["reality_repairs"] += 1
                 planning_draft = result.parsed_data
                 failed_candidate = planning_draft
                 data = compile_generation_draft(planning_draft, trip)
@@ -430,6 +495,9 @@ async def generate_initial_itinerary(
             break
 
         weather_snapshot, weather_warnings = await weather_task
+        generation_metrics["weather_ms"] = round(
+            (time.perf_counter() - weather_started) * 1000
+        )
         weather_by_date = {
             str(day.get("date")): day.get("weather")
             for day in weather_snapshot.get("days", [])
@@ -446,10 +514,25 @@ async def generate_initial_itinerary(
             require_round_trip=requires_intercity_transport(trip),
         )
 
+        generation_metrics["total_ms"] = round(
+            (time.perf_counter() - generation_started) * 1000
+        )
         run.input_snapshot = {
             **(run.input_snapshot or {}),
-            "progress_step": 3,
-            "progress_label": "正在生成计划",
+            "generation_metrics": generation_metrics,
+        }
+        logger.info(
+            "ai_generate_metrics trip_id=%s run_id=%s metrics=%s",
+            trip.id,
+            run.id,
+            generation_metrics,
+        )
+
+        run.input_snapshot = {
+            **(run.input_snapshot or {}),
+            "progress_step": 5,
+            "progress_label": "质检完成，正在保存最终行程",
+            "generation_phase": "persisting",
         }
         await session.commit()
         new_version = await bump_trip_version(
@@ -1566,22 +1649,30 @@ async def _prequery_poi_candidates(
     candidates: list[dict] = []
     warnings: list[dict] = []
     search_city = normalize_poi_search_city(city)
-    for keyword in ("热门景点", "特色餐厅", "舒适型酒店", "交通枢纽"):
+
+    async def query(keyword: str) -> tuple[str, dict | None, dict | None]:
         try:
             result = await client.search_poi(keyword=keyword, city=search_city)
         except AppError as exc:
             if not exc.code.startswith("AMAP_"):
                 raise
-            warnings.append(
-                {
-                    "service": "amap",
-                    "stage": "prequery",
-                    "code": exc.code,
-                    "message": exc.message,
-                    "degraded": True,
-                }
-            )
-            break
+            return keyword, None, {
+                "service": "amap",
+                "stage": "prequery",
+                "code": exc.code,
+                "message": exc.message,
+                "degraded": True,
+            }
+        return keyword, result, None
+
+    results = await asyncio.gather(
+        *(query(keyword) for keyword in ("热门景点", "特色餐厅", "舒适型酒店", "交通枢纽"))
+    )
+    for _, result, warning in results:
+        if warning is not None:
+            warnings.append(warning)
+        if result is None:
+            continue
         for item in result.get("items", [])[:8]:
             if not item.get("name"):
                 continue

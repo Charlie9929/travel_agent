@@ -28,6 +28,9 @@ class QWeatherClient:
         self.retries = retries
         self.cache_ttl_seconds = cache_ttl_seconds
         self._forecast_cache: dict[str, tuple[float, dict[str, Any], dict[str, Any]]] = {}
+        self._forecast_inflight: dict[
+            str, asyncio.Task[tuple[dict[str, Any], dict[str, Any]]]
+        ] = {}
 
     def _headers(self) -> dict[str, str]:
         if not self.api_host:
@@ -49,15 +52,28 @@ class QWeatherClient:
             cached and time.monotonic() - cached[0] <= self.cache_ttl_seconds
         )
         stale = False
+        cache_hit = False
         if cache_is_fresh and cached:
             _, location, forecast_body = cached
+            cache_hit = True
         else:
             try:
-                location, forecast_body = await self._fetch_forecast(
-                    base_url=base_url,
-                    city_code=city_code,
-                    headers=headers,
-                )
+                cache_key = city_code.strip().casefold()
+                task = self._forecast_inflight.get(cache_key)
+                if task is None:
+                    task = asyncio.create_task(
+                        self._fetch_forecast(
+                            base_url=base_url,
+                            city_code=city_code,
+                            headers=headers,
+                        )
+                    )
+                    self._forecast_inflight[cache_key] = task
+                try:
+                    location, forecast_body = await task
+                finally:
+                    if self._forecast_inflight.get(cache_key) is task:
+                        self._forecast_inflight.pop(cache_key, None)
                 self._forecast_cache[cache_key] = (
                     time.monotonic(),
                     location,
@@ -91,6 +107,7 @@ class QWeatherClient:
             "provider": "qweather",
             "queried_at": datetime.now(UTC),
             "stale": stale,
+            "cache_hit": cache_hit,
             "attributions": (forecast_body.get("metadata") or {}).get("attributions", []),
         }
 
