@@ -19,6 +19,7 @@ from app.services.ai_service import (
     _rebase_replan_candidate,
     _repair_opening_hours_order,
     _validate_initial_generation_content,
+    _validate_replan_feasibility,
 )
 
 
@@ -180,6 +181,44 @@ def test_replan_candidate_rejects_cross_day_diff() -> None:
         validate_replan_candidate(original, candidate, day_number=1, after_time="09:00")
     assert exc_info.value.code == "AGENT_OUTPUT_INVALID"
     assert exc_info.value.detail[0]["code"] == "OP_OUTSIDE_SCOPE_DAY"
+
+
+def test_replan_rejects_new_opening_hours_conflict() -> None:
+    original = _itinerary()
+    original["days"][0]["activities"] = [
+        {
+            "activity_id": "act-1",
+            "type": "poi",
+            "title": "演唱会",
+            "time_slot": {"start": "18:45", "end": "20:00"},
+            "location": {"name": "体育中心"},
+            "status": "planned",
+        },
+        {
+            "activity_id": "act-2",
+            "type": "meal",
+            "title": "晚餐",
+            "time_slot": {"start": "20:05", "end": "20:25"},
+            "location": {"name": "十少茶餐室"},
+            "open_hours_hint": "10:00-20:30",
+            "status": "planned",
+        },
+    ]
+    proposed = deepcopy(original)
+    proposed["days"][0]["activities"][0]["time_slot"] = {
+        "start": "18:45",
+        "end": "22:00",
+    }
+    proposed["days"][0]["activities"][1]["time_slot"] = {
+        "start": "22:20",
+        "end": "23:20",
+    }
+
+    with pytest.raises(AppError) as exc_info:
+        _validate_replan_feasibility(original, proposed)
+
+    assert exc_info.value.code == "AGENT_OUTPUT_INVALID"
+    assert exc_info.value.detail[0]["code"] == "OUTSIDE_OPEN_HOURS"
 
 
 def test_scoped_replan_day_is_merged_into_full_itinerary() -> None:

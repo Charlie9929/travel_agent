@@ -48,7 +48,9 @@ L1 校验会强制执行：
 3. 被替换活动必须保留（status=replaced），不能删除——多人协同需要追溯"谁换掉了哪个"
 4. price_type 只能是 "estimate"，source 只能是 "llm"
 5. 单日时间不重叠：修改后的当天 activities 按 start 升序，end < 下一个 start
-6. 输出纯 JSON
+6. 营业时间必须满足：非交通活动若带有 `open_hours_hint`，调整后的完整 `time_slot` 必须落在营业区间内；
+   不能因为固定活动变晚就把晚餐机械后移。应优先把晚餐提前、替换为仍在营业的具体餐厅，或在确实无解时说明无法安排。
+7. 输出纯 JSON
 
 # 边界场景处理
 - trigger.target_activity_ids 中某些 id 在行程里不存在（已被队友替换）：忽略不存在的 id，按 after_time 时间范围自由重排即可。不要因为找不到某个 id 就报错。

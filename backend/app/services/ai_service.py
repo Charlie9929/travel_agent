@@ -131,6 +131,9 @@ REPLAN_REPAIR_INSTRUCTION = """
 必须返回完整的候选 JSON，包含 summary、diff.ops 和 proposed_day；只输出 JSON。
 只修复报错部分，不得扩大重排范围，不得更改未涉及活动的 activity_id。
 不得删除午餐导致当天跨越午餐时段却没有 meal；若出现 MISSING_LUNCH，必须补回午餐。
+必须重新核对所有被调整活动的营业时间。若活动带有 open_hours_hint，
+调整后的完整活动时段必须落在营业区间内；
+不能只把相邻活动整体往后推。固定活动挤压晚餐时，应把晚餐提前、替换为仍在营业的地点，或明确返回无法安排的候选，不能保留营业时间冲突。
 """.strip()
 RAW_JSON_RETRY_INSTRUCTION = """
 
@@ -165,6 +168,40 @@ def get_llm_client() -> LLMClient:
         base_url=settings.deepseek_base_url,
         api_key=settings.deepseek_api_key,
     )
+
+
+_REPLAN_FEASIBILITY_CODES = {
+    "OUTSIDE_OPEN_HOURS",
+    "TIME_OVERLAP",
+    "INVALID_TIME",
+    "INVALID_TIME_RANGE",
+    "BUDGET_EXCEEDED",
+}
+
+
+def _validate_replan_feasibility(
+    old_itinerary: dict, proposed_itinerary: dict
+) -> None:
+    """Reject new schedule conflicts introduced by a local replan."""
+    old_errors = validate_trip_rules(old_itinerary)["errors"]
+    old_error_keys = {
+        (item.get("code"), item.get("path"))
+        for item in old_errors
+        if item.get("code") in _REPLAN_FEASIBILITY_CODES
+    }
+    new_errors = [
+        item
+        for item in validate_trip_rules(proposed_itinerary)["errors"]
+        if item.get("code") in _REPLAN_FEASIBILITY_CODES
+        and (item.get("code"), item.get("path")) not in old_error_keys
+    ]
+    if new_errors:
+        raise AppError(
+            "AGENT_OUTPUT_INVALID",
+            "重排候选引入了新的时间或营业时间冲突",
+            status_code=502,
+            detail=new_errors,
+        )
 
 
 @lru_cache
@@ -567,6 +604,12 @@ async def generate_initial_itinerary(
         return run, result, new_version
     except AppError as exc:
         original_detail = exc.detail
+        logger.warning(
+            "ai_generate_failed trip_id=%s run_id=%s code=%s",
+            trip_id,
+            run_id,
+            exc.code,
+        )
         await _mark_run_failed(
             session,
             run_id=run_id,
@@ -583,6 +626,7 @@ async def generate_initial_itinerary(
         }
         raise
     except Exception:
+        logger.exception("ai_generate_internal_error trip_id=%s run_id=%s", trip_id, run_id)
         await _mark_run_failed(
             session,
             run_id=run_id,
@@ -730,6 +774,10 @@ async def generate_replan_candidate(
                     day_number=day_number,
                     after_time=scope["after_time"],
                 )
+                _validate_replan_feasibility(
+                    old_itinerary,
+                    candidate["proposed_itinerary"],
+                )
                 break
             except AppError as exc:
                 if (
@@ -781,6 +829,12 @@ async def generate_replan_candidate(
         return run, result
     except AppError as exc:
         original_detail = exc.detail
+        logger.warning(
+            "ai_replan_failed trip_id=%s run_id=%s code=%s",
+            trip_id,
+            run_id,
+            exc.code,
+        )
         await _mark_run_failed(
             session,
             run_id=run_id,
@@ -797,6 +851,7 @@ async def generate_replan_candidate(
         }
         raise
     except Exception:
+        logger.exception("ai_replan_internal_error trip_id=%s run_id=%s", trip_id, run_id)
         await _mark_run_failed(
             session,
             run_id=run_id,
@@ -1094,6 +1149,7 @@ async def apply_ai_candidate(
             day_number=int(scope["day_index"]),
             after_time=scope.get("after_time"),
         )
+        _validate_replan_feasibility(old_itinerary, proposed)
     else:
         validate_revision_candidate(old_itinerary, candidate)
     expected_version = base_version
@@ -1146,6 +1202,7 @@ async def apply_ai_candidate(
                 day_number=target_day,
                 after_time=scope.get("after_time"),
             )
+            _validate_replan_feasibility(current_itinerary, proposed)
             expected_version = trip.version
 
     new_version = await bump_trip_version(

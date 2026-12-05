@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import time
 from uuid import uuid4
 
@@ -53,6 +54,7 @@ from app.services.trip_constraints import normalize_constraints
 
 router = APIRouter(prefix="/ai", tags=["ai"])
 trip_ai_router = APIRouter(prefix="/trips/{trip_id}/ai-runs", tags=["ai"])
+logger = logging.getLogger(__name__)
 
 GUIDE_IMAGE_TYPES = {"image/jpeg", "image/png"}
 MAX_GUIDE_IMAGE_BYTES = 5 * 1024 * 1024
@@ -117,6 +119,12 @@ async def _complete_initial_generation(
         except Exception:
             # generate_initial_itinerary already records provider/validation failures.
             # Keep the task from leaking an exception into the background worker.
+            logger.exception(
+                "initial_generation_background_error trip_id=%s run_id=%s user_id=%s",
+                trip_id,
+                ai_run_id,
+                user_id,
+            )
             if run.status == "running":
                 run.status = "failed"
                 run.error_code = "INTERNAL_ERROR"

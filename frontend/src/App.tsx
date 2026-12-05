@@ -181,6 +181,7 @@ function specificErrorMessage(error: unknown) {
     AGENT_RATE_LIMIT: "Agent 请求过于频繁，请稍后重试",
     AGENT_QUOTA_EXCEEDED: "Agent 账户额度不足",
     AGENT_OUTPUT_INVALID: "Agent 返回的行程格式不符合要求",
+    INTERNAL_ERROR: "Agent 后端处理失败，已记录错误原因，请稍后重试",
     VERSION_CONFLICT: "行程已被其他成员更新，请刷新后重试",
   };
   return providerLabels[error.code] || error.message;
@@ -1018,7 +1019,20 @@ function App() {
         updateRun(run);
         status = String(run.status ?? "running");
       }
-      if (status !== "applied" && status !== "succeeded") throw new Error("Agent 生成失败，请稍后重试");
+      if (status !== "applied" && status !== "succeeded") {
+        const failedOutput = finalRun?.candidate_output;
+        const validationErrors = (
+          failedOutput && typeof failedOutput === "object"
+            ? (failedOutput as JsonObject).validation_errors
+            : undefined
+        );
+        throw new ApiError(
+          "Agent 生成失败",
+          502,
+          String(finalRun?.error_code || "INTERNAL_ERROR"),
+          { validation_errors: validationErrors },
+        );
+      }
       setGenerationStep(generationSteps.length);
       setGenerationDraft(null);
       setGenerateOpen(false);
